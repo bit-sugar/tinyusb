@@ -29,6 +29,14 @@
  * This file is part of the TinyUSB stack.
  */
 
+// Modified from TinyUSB 0.21.0.
+// Change: bulk IN endpoints are double-buffered (the parts marked FSDEV_BULK_IN_DBUF), and dcd_dbuf_fast() hands
+// the next packet over at the very start of the USB interrupt.
+// Why: a host may send the next IN token within a few microseconds of its ACK. The original arms the next packet
+// too late for that, the endpoint answers NAK, and some hosts then leave it alone for a good part of the frame:
+// 4 packets per millisecond instead of up to 16.
+#define FSDEV_BULK_IN_DBUF 1
+
 /**********************************************
  * This driver has been tested with the following MCUs:
  *  - F070, F072, L053, F042F6
@@ -113,6 +121,8 @@ typedef struct {
   uint16_t   max_packet_size;
   uint8_t    ep_idx;         // index for USB_EPnR register
   bool       iso_in_sending; // Workaround for ISO IN EP doesn't have interrupt mask
+  bool       dbuf;           // double-buffered bulk IN
+  bool       db_ready;       // the buffer owned by software is filled and waits for hand-over
 } xfer_ctl_t;
 
 // EP allocator
@@ -120,10 +130,15 @@ typedef struct {
   uint8_t ep_num;
   uint8_t ep_type;
   bool    allocated[2];
+  bool    dbuf_in; // register is used by a double-buffered bulk IN endpoint only
 } ep_alloc_t;
 
 static xfer_ctl_t xfer_status[CFG_TUD_ENDPPOINT_MAX][2];
 static ep_alloc_t ep_alloc_status[FSDEV_EP_COUNT];
+#ifdef FSDEV_BULK_IN_DBUF
+static volatile uint8_t dbuf_ready_mask;  // bit per EP register: a filled buffer waits for hand-over
+static volatile uint8_t dbuf_handed_mask; // bit per EP register: the fast path already handed it over
+#endif
 static uint8_t    remoteWakeCountdown; // When wake is requested
 #if defined(TUP_USBIP_FSDEV_CH32)
 static bool       ep0_ctrl_dir_in;
@@ -247,7 +262,12 @@ static void handle_bus_reset(uint8_t rhport) {
     ep_alloc_status[i].ep_type      = 0xFF;
     ep_alloc_status[i].allocated[0] = false;
     ep_alloc_status[i].allocated[1] = false;
+    ep_alloc_status[i].dbuf_in      = false;
   }
+#ifdef FSDEV_BULK_IN_DBUF
+  dbuf_ready_mask  = 0;
+  dbuf_handed_mask = 0;
+#endif
 
   // Reset PMA allocation
   ep_buf_ptr = FSDEV_BTABLE_BASE + 8 * FSDEV_EP_COUNT;
@@ -261,6 +281,67 @@ static void handle_bus_reset(uint8_t rhport) {
 
   FSDEV_REG->DADDR = U_DADDR_EF; // Enable USB Function
 }
+
+#ifdef FSDEV_BULK_IN_DBUF
+// Double-buffered bulk IN.
+// The peripheral sends buffer #DTOG_TX. Software owns buffer #SW_BUF (the DTOG_RX bit). The endpoint NAKs while
+// DTOG_TX == SW_BUF, and toggling SW_BUF hands the filled buffer over.
+// Fast path, to be called first thing in the USB interrupt: the host may send the next IN token a few microseconds
+// after its ACK, so hand the waiting buffer over before anything else.
+void dcd_dbuf_fast(void);
+__attribute__((optimize("O2"))) void dcd_dbuf_fast(void) {
+  uint32_t mask = dbuf_ready_mask;
+  while (mask != 0) {
+    const uint32_t i   = (uint32_t)__builtin_ctz(mask);
+    const uint32_t bit = 1u << i;
+    mask &= ~bit;
+    const uint32_t reg = FSDEV_REG->ep[i].reg;
+    if (reg & U_EP_CTR_TX) {
+      FSDEV_REG->ep[i].reg = (fsdev_bus_t)(((reg & (U_EPREG_MASK | U_EPTX_STAT)) ^ (EP_STAT_VALID << U_EPTX_STAT_Pos)) |
+                                           U_EP_CTR_TX | U_EP_CTR_RX | U_EP_DTOG_RX);
+      dbuf_ready_mask  &= (uint8_t)~bit;
+      dbuf_handed_mask |= (uint8_t)bit;
+    }
+  }
+}
+
+static void dbuf_load(xfer_ctl_t *xfer, uint16_t ep_ix, uint8_t buf_id) {
+  const uint16_t   len     = tu_min16(xfer->total_len - xfer->queued_len, xfer->max_packet_size);
+  fsdev_pma_buf_t *pma_buf = PMA_BUF_AT((uint16_t)btable_get_addr(ep_ix, buf_id));
+  if (xfer->ff) {
+    tu_hwfifo_write_from_fifo(pma_buf, xfer->ff, len, NULL);
+  } else {
+    tu_hwfifo_write(pma_buf, &(xfer->buffer[xfer->queued_len]), len, NULL);
+  }
+  xfer->queued_len += len;
+  btable_set_count(ep_ix, buf_id, len);
+}
+
+static void dbuf_handover(uint16_t ep_ix) {
+  uint32_t ep_reg = ep_read(ep_ix);
+  ep_reg &= U_EPREG_MASK | EP_STAT_MASK(TUSB_DIR_IN);
+  ep_change_status(&ep_reg, TUSB_DIR_IN, EP_STAT_VALID);
+  ep_reg |= U_EP_CTR_TX | U_EP_CTR_RX | U_EP_DTOG_RX; // toggle SW_BUF
+  ep_write(ep_ix, ep_reg, true);
+}
+
+static void dbuf_start(xfer_ctl_t *xfer, uint16_t ep_ix) {
+  // Idle: DTOG_TX == SW_BUF, both buffers are free and the peripheral will send buffer #SW_BUF next.
+  const uint8_t sw = (ep_read(ep_ix) & U_EP_DTOG_RX) ? 1 : 0;
+  dbuf_load(xfer, ep_ix, sw);
+  xfer->db_ready = false;
+  fsdev_int_disable(0);
+  dbuf_ready_mask  &= (uint8_t)~(1u << ep_ix);
+  dbuf_handed_mask &= (uint8_t)~(1u << ep_ix);
+  if (xfer->total_len != xfer->queued_len) {
+    dbuf_load(xfer, ep_ix, sw ^ 1u);
+    xfer->db_ready = true;
+    dbuf_ready_mask |= (uint8_t)(1u << ep_ix);
+  }
+  dbuf_handover(ep_ix);
+  fsdev_int_enable(0);
+}
+#endif
 
 // Handle CTR interrupt for the TX/IN direction
 static void handle_ctr_tx(uint32_t ep_id) {
@@ -284,6 +365,36 @@ static void handle_ctr_tx(uint32_t ep_id) {
   #endif
     btable_set_count(ep_id, buf_id, 0);
   }
+
+#ifdef FSDEV_BULK_IN_DBUF
+  if (xfer->dbuf) {
+    // The packet just ACKed toggled DTOG_TX, which now equals SW_BUF: the endpoint NAKs until hand-over.
+    const uint8_t bit = (uint8_t)(1u << ep_id);
+    if (dbuf_handed_mask & bit) {
+      // ep_reg was read after the fast path toggled SW_BUF: software owns buffer #SW_BUF now
+      const uint8_t sw = (ep_reg & U_EP_DTOG_RX) ? 1 : 0;
+      dbuf_handed_mask &= (uint8_t)~bit;
+      xfer->db_ready = false;
+      if (xfer->total_len != xfer->queued_len) {
+        dbuf_load(xfer, (uint16_t)ep_id, sw);
+        xfer->db_ready = true;
+        dbuf_ready_mask |= bit;
+      }
+    } else if (xfer->db_ready) {
+      const uint8_t sw = (ep_reg & U_EP_DTOG_RX) ? 1 : 0;
+      xfer->db_ready   = false;
+      dbuf_handover((uint16_t)ep_id);
+      if (xfer->total_len != xfer->queued_len) {
+        dbuf_load(xfer, (uint16_t)ep_id, sw ^ 1u);
+        xfer->db_ready = true;
+        dbuf_ready_mask |= bit;
+      }
+    } else {
+      dcd_event_xfer_complete(0, ep_num | TUSB_DIR_IN_MASK, xfer->queued_len, XFER_RESULT_SUCCESS, true);
+    }
+    return;
+  }
+#endif
 
   if (xfer->total_len != xfer->queued_len) {
     dcd_transmit_packet(xfer, (uint16_t)ep_id);
@@ -517,6 +628,26 @@ static uint8_t dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type) {
   const uint8_t dir   = tu_edpt_dir(ep_addr);
 
   for (uint8_t i = 0; i < FSDEV_EP_COUNT; i++) {
+#ifdef FSDEV_BULK_IN_DBUF
+    const bool want_dbuf_in = (ep_type == TUSB_XFER_BULK) && (dir == TUSB_DIR_IN);
+    if (ep_alloc_status[i].dbuf_in) {
+      if (want_dbuf_in && ep_alloc_status[i].ep_num == epnum) {
+        return i;
+      }
+      continue; // the register cannot be shared
+    }
+    if (want_dbuf_in) {
+      if (ep_alloc_status[i].ep_num == 0xFF) {
+        ep_alloc_status[i].ep_num         = epnum;
+        ep_alloc_status[i].ep_type        = ep_type;
+        ep_alloc_status[i].allocated[dir] = true;
+        ep_alloc_status[i].dbuf_in        = true;
+        return i;
+      }
+      continue;
+    }
+#endif
+
     // Check if already allocated
     if (ep_alloc_status[i].allocated[dir] && ep_alloc_status[i].ep_type == ep_type &&
         ep_alloc_status[i].ep_num == epnum) {
@@ -604,13 +735,32 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
       TU_ASSERT(false);
   }
 
-  /* Create a packet memory buffer area. */
-  uint16_t pma_addr = (uint16_t)dcd_pma_alloc(packet_size, false);
-  btable_set_addr(ep_idx, dir == TUSB_DIR_IN ? BTABLE_BUF_TX : BTABLE_BUF_RX, pma_addr);
-
   xfer_ctl_t *xfer      = xfer_ctl_ptr(ep_num, dir);
   xfer->max_packet_size = packet_size;
   xfer->ep_idx          = ep_idx;
+  xfer->dbuf            = false;
+  xfer->db_ready        = false;
+
+#ifdef FSDEV_BULK_IN_DBUF
+  if (ep_alloc_status[ep_idx].dbuf_in) {
+    const uint32_t pma_addr2 = dcd_pma_alloc(packet_size, true);
+    btable_set_addr(ep_idx, 0, (uint16_t)pma_addr2);
+    btable_set_addr(ep_idx, 1, (uint16_t)(pma_addr2 >> 16));
+    btable_set_count(ep_idx, 0, 0);
+    btable_set_count(ep_idx, 1, 0);
+    xfer->dbuf = true;
+
+    ep_reg |= U_EP_KIND;
+    ep_change_status(&ep_reg, TUSB_DIR_IN, EP_STAT_NAK);
+    // DTOG_TX, DTOG_RX (SW_BUF) and STAT_RX keep their current value in ep_reg, so the write clears them
+    ep_write(ep_idx, ep_reg, true);
+    return true;
+  }
+#endif
+
+  /* Create a packet memory buffer area. */
+  uint16_t pma_addr = (uint16_t)dcd_pma_alloc(packet_size, false);
+  btable_set_addr(ep_idx, dir == TUSB_DIR_IN ? BTABLE_BUF_TX : BTABLE_BUF_RX, pma_addr);
 
   ep_change_status(&ep_reg, dir, EP_STAT_NAK);
   ep_change_dtog(&ep_reg, dir, 0);
@@ -638,6 +788,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
     ep_alloc_status[i].ep_type      = 0xFF;
     ep_alloc_status[i].allocated[0] = false;
     ep_alloc_status[i].allocated[1] = false;
+    ep_alloc_status[i].dbuf_in      = false;
   }
 
   dcd_int_enable(rhport);
@@ -761,6 +912,12 @@ static bool edpt_xfer(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir) {
       ep0_set_type(U_EP_CONTROL, true);
     }
 #endif
+#ifdef FSDEV_BULK_IN_DBUF
+    if (xfer->dbuf) {
+      dbuf_start(xfer, ep_idx);
+      return true;
+    }
+#endif
     dcd_transmit_packet(xfer, ep_idx);
   } else {
     uint32_t ep_reg = ep_read(ep_idx) | U_EP_CTR_TX | U_EP_CTR_RX; // reserve CTR
@@ -853,7 +1010,12 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   const uint8_t    ep_idx = xfer->ep_idx;
 
   uint32_t ep_reg = ep_read(ep_idx) | U_EP_CTR_TX | U_EP_CTR_RX; // reserve CTR bits
-  ep_reg &= U_EPREG_MASK | EP_STAT_MASK(dir) | EP_DTOG_MASK(dir);
+  ep_reg &= U_EPREG_MASK | EP_STAT_MASK(dir) | EP_DTOG_MASK(dir) | (xfer->dbuf ? U_EP_DTOG_RX : 0u);
+  xfer->db_ready = false;
+#ifdef FSDEV_BULK_IN_DBUF
+  dbuf_ready_mask  &= (uint8_t)~(1u << ep_idx);
+  dbuf_handed_mask &= (uint8_t)~(1u << ep_idx);
+#endif
 
   if (!ep_is_iso(ep_reg)) {
     ep_change_status(&ep_reg, dir, EP_STAT_NAK);
