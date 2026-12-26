@@ -381,8 +381,10 @@ static void handle_ctr_tx(uint32_t ep_id) {
         dbuf_ready_mask |= bit;
       }
     } else if (xfer->db_ready) {
+      // The fast path did not run for this packet (its CTR came while the handler was already looping)
       const uint8_t sw = (ep_reg & U_EP_DTOG_RX) ? 1 : 0;
       xfer->db_ready   = false;
+      dbuf_ready_mask &= (uint8_t)~bit;
       dbuf_handover((uint16_t)ep_id);
       if (xfer->total_len != xfer->queued_len) {
         dbuf_load(xfer, (uint16_t)ep_id, sw ^ 1u);
